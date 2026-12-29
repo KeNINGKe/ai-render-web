@@ -1,4 +1,10 @@
-import { computeSeedreamSize, SEEDREAM_MAX_IMAGE_PIXELS } from "./render-utils.js";
+import {
+  computeSeedreamSize,
+  SEEDREAM_MAX_IMAGE_DATA_URL_LENGTH,
+  SEEDREAM_MAX_IMAGE_EDGE,
+  SEEDREAM_MAX_IMAGE_FILE_BYTES,
+  SEEDREAM_MAX_IMAGE_PIXELS
+} from "./render-utils.js";
 import { buildSeedreamRenderPrompt, buildInpaintPrompt } from "./seedream-prompts.js";
 import { SEEDREAM_QUALITY_MODES } from "./preset-config.js";
 import { SEEDREAM_MODELS, DEFAULT_SEEDREAM_MODEL } from "./seedream-models.js";
@@ -201,23 +207,51 @@ function readFileAsDataUrl(file) {
   });
 }
 
-// 只在超过 Seedream 参考图像素上限（3600 万）时才等比缩小，正常图原样返回 null。
-function downscaleToLimit(img) {
+const SUPPORTED_REF_MIMES = new Set(["image/png", "image/jpeg", "image/webp"]);
+
+// 超出 Seedream 参考图限制（3600 万像素 / 单边 6000px / 体积接近 10 MB / 非 PNG/JPEG/WebP）时自动等比缩放并转 JPEG，
+// 避免直接发送超大 PNG 或不支持格式触发火山方舟 400；正常小图原样返回 null。
+function downscaleToLimit(img, file = null) {
   const w = img.naturalWidth;
   const h = img.naturalHeight;
-  if (w * h <= SEEDREAM_MAX_IMAGE_PIXELS) return null;
-  const scale = Math.sqrt((SEEDREAM_MAX_IMAGE_PIXELS * 0.98) / (w * h));
-  const canvas = document.createElement("canvas");
-  canvas.width = Math.max(1, Math.floor(w * scale));
-  canvas.height = Math.max(1, Math.floor(h * scale));
-  const ctx = canvas.getContext("2d");
-  ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-  return canvas.toDataURL("image/jpeg", 0.92);
+  if (!w || !h) return null;
+  const overPixels = w * h > SEEDREAM_MAX_IMAGE_PIXELS;
+  const overEdge = Math.max(w, h) > SEEDREAM_MAX_IMAGE_EDGE;
+  const overBytes = Boolean(file && file.size > SEEDREAM_MAX_IMAGE_FILE_BYTES);
+  const unsupportedMime = Boolean(file && file.type && !SUPPORTED_REF_MIMES.has(file.type.toLowerCase()));
+  if (!overPixels && !overEdge && !overBytes && !unsupportedMime) return null;
+
+  let scale = Math.min(
+    1,
+    overPixels ? Math.sqrt((SEEDREAM_MAX_IMAGE_PIXELS * 0.98) / (w * h)) : 1,
+    overEdge ? SEEDREAM_MAX_IMAGE_EDGE / Math.max(w, h) : 1
+  );
+  const encode = (curScale, quality) => {
+    const canvas = document.createElement("canvas");
+    canvas.width = Math.max(1, Math.floor(w * curScale));
+    canvas.height = Math.max(1, Math.floor(h * curScale));
+    const ctx = canvas.getContext("2d");
+    ctx.fillStyle = "#ffffff";
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+    return canvas.toDataURL("image/jpeg", quality);
+  };
+
+  for (const quality of [0.92, 0.85, 0.75]) {
+    const dataUrl = encode(scale, quality);
+    if (dataUrl.length <= SEEDREAM_MAX_IMAGE_DATA_URL_LENGTH) return dataUrl;
+  }
+  while (scale > 0.25) {
+    scale *= 0.8;
+    const dataUrl = encode(scale, 0.8);
+    if (dataUrl.length <= SEEDREAM_MAX_IMAGE_DATA_URL_LENGTH) return dataUrl;
+  }
+  return encode(scale, 0.72);
 }
 
-// 当前参考图的 dataURL：超像素上限时用缩小版，否则读原文件。
+// 当前参考图的 dataURL：超限时用压缩/缩小版，否则读原文件。
 async function currentReferenceDataUrl() {
-  return downscaleToLimit($("#previewImage")) || await readFileAsDataUrl(state.imageFile);
+  return downscaleToLimit($("#previewImage"), state.imageFile) || await readFileAsDataUrl(state.imageFile);
 }
 
 // 历史列表用的小缩略图（最长边约 320px）。失败返回空串，不影响渲染本身。
@@ -304,13 +338,13 @@ function fileFromBlob(blob, name) {
   return new File([blob], `${name}.${ext}`, { type: blob.type || "image/jpeg" });
 }
 
-// 处理附加参考图：超 Seedream 像素上限时等比缩小，否则读原文件；结果缓存在条目上。
+// 处理附加参考图：超 Seedream 像素/体积上限时等比缩放压缩，否则读原文件；结果缓存在条目上。
 async function processedExtraRef(entry) {
   if (entry.dataUrl) return entry.dataUrl;
   const img = await loadImageElement(entry.objectUrl);
   entry.width = img.naturalWidth;
   entry.height = img.naturalHeight;
-  entry.dataUrl = downscaleToLimit(img) || await readFileAsDataUrl(entry.file);
+  entry.dataUrl = downscaleToLimit(img, entry.file) || await readFileAsDataUrl(entry.file);
   return entry.dataUrl;
 }
 

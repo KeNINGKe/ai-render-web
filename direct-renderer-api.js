@@ -6,6 +6,50 @@ const ARK_ENDPOINT = "https://ark.cn-beijing.volces.com/api/v3/images/generation
 const STORAGE_WARNING = "浏览器存储不可用；历史和参考图无法持久保存，每日次数限制仅在当前会话生效。";
 const POSSIBLY_BILLED = "本次请求可能已经计费，请先核对火山方舟记录，不要直接重复生成。";
 
+function safeToken(value) {
+  return typeof value === "string" && /^[A-Za-z0-9._-]{1,64}$/.test(value.trim()) ? value.trim() : "";
+}
+
+// 将火山方舟结构化错误映射为可排查的中文提示，不直接回显上游原文（避免泄露用户输入或敏感字段）。
+function formatArkHttpError(status, result) {
+  if (status === 401) return "API Key 无效或已过期，请检查设置中的自有 Key。";
+  if (status === 429) return "火山方舟请求限流或额度不足，请检查账户并稍后手动重试。";
+
+  const code = safeToken(result?.error?.code);
+  const param = safeToken(result?.error?.param);
+  const rawMessage = typeof result?.error?.message === "string" ? result.error.message : "";
+
+  if (/SensitiveContent/i.test(code) || /\b(?:sensitive|moderation|safety)\b/i.test(rawMessage)) {
+    return `火山方舟内容安全审核未通过（${status}），请调整提示词或参考图后重试。`;
+  }
+  if (status === 404 || /ModelNotOpen|NotFound/i.test(code)) {
+    return `所选模型未开通或不可用（${status}${code ? ` · ${code}` : ""}），请在火山方舟控制台开通模型，或在设置中切换为 Seedream 5.0 Pro。`;
+  }
+  if (status === 403 || /AccountOverdue|QuotaExceeded|SetLimitExceeded|InsufficientBalance/i.test(code)) {
+    return `火山方舟账户权限受限、欠费或已达限额（${status}${code ? ` · ${code}` : ""}），请前往火山方舟控制台检查。`;
+  }
+  if (status === 413) {
+    return "请求体过大（413），请减少附加参考图数量或压缩参考图后重试。";
+  }
+  if (param === "size" || /\bimage area\b|\baspect ratio\b/i.test(rawMessage)) {
+    const minMatch = /at least\s+(\d+)\s+pixels/i.exec(rawMessage);
+    const maxMatch = /at most\s+(\d+)\s+pixels/i.exec(rawMessage);
+    if (minMatch) return `火山方舟拒绝了输出尺寸（${status}）：输出总像素不得低于 ${minMatch[1]}，请提高输出档位或更换图片比例。`;
+    if (maxMatch) return `火山方舟拒绝了输出尺寸（${status}）：输出总像素不得超过 ${maxMatch[1]}，请降低输出档位后重试。`;
+    if (/aspect ratio/i.test(rawMessage)) return `火山方舟拒绝了输出尺寸（${status}）：图片宽高比超出模型支持范围（1:16 ~ 16:1）。`;
+    return `火山方舟拒绝了输出尺寸参数（${status}），请调整输出档位或检查所选模型支持的分辨率。`;
+  }
+  if (param === "image" || /\bimage\b.*(?:format|decode|size|large|pixel|dimension|resolution)/i.test(rawMessage)) {
+    return `火山方舟拒绝了参考图（${status}）：图片格式、体积（需 ≤ 10 MB）或尺寸不符合要求，请更换或压缩参考图后重试。`;
+  }
+  if (param === "prompt") {
+    return `火山方舟拒绝了提示词参数（${status}），请精简或调整提示词后重试。`;
+  }
+
+  const detail = [code && `错误码：${code}`, param && `参数：${param}`].filter(Boolean).join("，");
+  return `火山方舟生成请求失败（${status}${detail ? `，${detail}` : ""}）。`;
+}
+
 function apiError(message, status = 0, extra = {}) {
   return Object.assign(new Error(message), { status, ...extra });
 }
@@ -218,9 +262,7 @@ export function createDirectRendererApi(config = {}, deps = {}) {
       }
       if (!response.ok) {
         const retryAfter = Number(response.headers.get("retry-after"));
-        const message = response.status === 401 ? "API Key 无效或已过期，请检查设置中的自有 Key。"
-          : response.status === 429 ? "火山方舟请求限流或额度不足，请检查账户并稍后手动重试。"
-          : `火山方舟生成请求失败（${response.status}）。`;
+        const message = formatArkHttpError(response.status, result);
         throw apiError(message + (response.status >= 500 ? POSSIBLY_BILLED : ""), response.status, {
           ...(response.status === 401 || response.status === 429 || response.status >= 500 ? { pauseQueue: true } : {}),
           ...(Number.isFinite(retryAfter) && retryAfter > 0 ? { retryAfter } : {})
